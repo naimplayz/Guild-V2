@@ -404,6 +404,115 @@ except Exception as _patch_err:
         pass
 
 
+# ==================== SQUAD INVITE PACING / RESTART ====================
+# Garena allows roughly one team invite per 10 seconds. The engine used to
+# re-send invites every 0.2s, which gets silently rate-limited, so the invited
+# bots never joined and the squad stayed incomplete forever.
+# Now: invite every 10s, keep trying for 30s (3 invite attempts). If the squad
+# is still not full after 30s, restart every bot of that squad, then let them
+# create the team, invite again and start matchmaking fresh.
+try:
+    br_engine.TEAM_INVITE_CYCLE_WAIT = 10.0   # 1 invite per 10s (Garena limit)
+    br_engine.TEAM_INVITE_MAX_TIME = 30.0     # 3 invites, then give up this round
+except Exception:
+    pass
+
+_squad_restart_pending: set = set()
+
+
+async def _restart_squad_workers(seed_uids, pending_key: str):
+    try:
+        await asyncio.sleep(1.0)
+        seeds = {str(u) for u in (seed_uids or []) if u}
+        gid = None
+        for u in seeds:
+            rec = bot_state.accounts.get(u) or {}
+            if rec.get("group_id"):
+                gid = str(rec["group_id"])
+                break
+
+        teams = load_all_team_files()
+        team = None
+        if gid:
+            team = next((t for t in teams if str(t.get("group_id")) == gid), None)
+        if team is None and seeds:
+            team = next(
+                (t for t in teams if seeds & {str(a.get("uid")) for a in t.get("accounts", [])}),
+                None,
+            )
+        if not team:
+            return
+
+        gid = str(team.get("group_id") or gid or "default")
+        region = str(team.get("region") or "BD").upper()
+        clan = str(team.get("clan_id") or "")
+        accs = [a for a in team.get("accounts", []) if a.get("uid") and a.get("password")]
+        if not accs:
+            return
+
+        bot_state.log(
+            f"[SQUAD RESTART] 30s e 3 invite fail — {len(accs)} bot restart kore abar invite + matchmaking...",
+            "warning",
+        )
+        for a in accs:
+            u = str(a["uid"])
+            task = bot_state.account_workers.pop(u, None)
+            if task and not task.done():
+                task.cancel()
+
+        await asyncio.sleep(0.6)
+
+        for a in accs:
+            u = str(a["uid"])
+            pwd = str(a["password"])
+            bot_state.update_status(u, "CONNECTING", 0)
+            task = asyncio.create_task(
+                br_engine.account_loop_guest(
+                    u, pwd,
+                    region_override=region,
+                    clan_override=clan,
+                    group_id=gid,
+                )
+            )
+            bot_state.account_workers[u] = task
+    except Exception as e:
+        try:
+            bot_state.log(f"[SQUAD RESTART] error: {e}", "error")
+        except Exception:
+            pass
+    finally:
+        _squad_restart_pending.discard(pending_key)
+
+
+_orig_squad_restart = getattr(br_engine, "_trigger_squad_restart", None)
+if _orig_squad_restart is not None:
+    async def _patched_squad_restart(ts, reason="Squad restart"):
+        result = await _orig_squad_restart(ts, reason)
+        try:
+            # Only after all 3 invites in the 30s window failed to fill the squad.
+            if str(reason).startswith("Incomplete squad"):
+                seeds = set()
+                gid = None
+                if isinstance(ts, dict):
+                    if ts.get("leader_uid"):
+                        seeds.add(str(ts["leader_uid"]))
+                    seeds.update(str(u) for u in (ts.get("peers") or {}).keys())
+                for u in seeds:
+                    rec = bot_state.accounts.get(u) or {}
+                    if rec.get("group_id"):
+                        gid = str(rec["group_id"])
+                        break
+                pending_key = gid or ("|".join(sorted(seeds)) or "squad")
+                if pending_key not in _squad_restart_pending:
+                    _squad_restart_pending.add(pending_key)
+                    asyncio.create_task(_restart_squad_workers(seeds, pending_key))
+        except Exception:
+            pass
+        return result
+
+    br_engine._trigger_squad_restart = _patched_squad_restart
+
+
 # ==================== GLORY PERSISTENCE ====================
 _glory_memo: Optional[int] = None
 
