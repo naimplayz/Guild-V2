@@ -1,0 +1,54 @@
+{
+  "8537057540": {
+    "unique_device_id": "Google|8ea4f1ef-045f-4422-82c5-7e71b8408cd9",
+    "brand": "OnePlus",
+    "model": "CPH2451",
+    "gpu_renderer": "Adreno (TM) 740",
+    "system_software": "Android OS 13 / API-33",
+    "screen_width": 2340,
+    "screen_height": 1080,
+    "screen_dpi": "410",
+    "memory": 6400,
+    "processor_details": "ARM64 FP ASIMD AES | 3100 | 8",
+    "client_ip": "103.5.154.52"
+  },
+  "8537057541": {
+    "unique_device_id": "Google|dd505a50-6da7-46b0-9efa-00cd4c03c3d5",
+    "brand": "Poco",
+    "model": "M2102J20SG",
+    "gpu_renderer": "Adreno (TM) 660",
+    "system_software": "Android OS 13 / API-33",
+    "screen_width": 2400,
+    "screen_height": 1080,
+    "screen_dpi": "395",
+    "memory": 5602,
+    "processor_details": "ARM64 FP ASIMD AES | 2960 | 8",
+    "client_ip": "27.144.215.63"
+  },
+  "8537057819": {
+    "unique_device_id": "Google|a14700cb-b06b-4189-a0a6-aa279c2deefe",
+    "brand": "OnePlus",
+    "model": "CPH2451",
+    "gpu_renderer": "Adreno (TM) 740",
+    "system_software": "Android OS 13 / API-33",
+    "screen_width": 2340,
+    "screen_height": 1080,
+    "screen_dpi": "410",
+    "memory": 6400,
+    "processor_details": "ARM64 FP ASIMD AES | 3100 | 8",
+    "client_ip": "103.9.115.85"
+  },
+  "8537057821": {
+    "unique_device_id": "Google|236131cc-8170-45f3-8300-69800cd1d232",
+    "brand": "Realme",
+    "model": "RMX3700",
+    "gpu_renderer": "Mali-G710",
+    "system_software": "Android OS 14 / API-34",
+    "screen_width": 2412,
+    "screen_height": 1080,
+    "screen_dpi": "394",
+    "memory": 5800,
+    "processor_details": "ARM64 FP ASIMD AES | 2850 | 8",
+    "client_ip": "202.138.148.82"
+  }
+}

@@ -373,6 +373,36 @@ bot_state = BotState()
 import br_engine
 br_engine.set_bot_state(bot_state)
 
+# ==================== ENGINE SAFETY PATCHES ====================
+# Garena sometimes answers MajorLogin with a short "Protection Bypass"
+# blacklist instead of a real ban. The engine treated the word "bypass"
+# as a permanent ban and stopped the worker forever. Treat only that
+# response as a temporary login failure so the account keeps retrying,
+# while real bans (ban / suspend / frozen / terminated / disabled) still stop it.
+try:
+    _orig_ml_ban_check = getattr(br_engine, "_check_majorlogin_ban", None)
+
+    def _is_protection_bypass(raw_bytes) -> bool:
+        try:
+            low = (raw_bytes or b"").decode("utf-8", "ignore").lower()
+        except Exception:
+            low = ""
+        if "protection bypass" not in low:
+            return False
+        return not any(k in low for k in ("ban", "suspend", "frozen", "terminat", "disabled"))
+
+    if _orig_ml_ban_check is not None:
+        def _patched_majorlogin_ban(proto, raw_bytes=b""):
+            if _is_protection_bypass(raw_bytes):
+                return False
+            return _orig_ml_ban_check(proto, raw_bytes)
+        br_engine._check_majorlogin_ban = _patched_majorlogin_ban
+except Exception as _patch_err:
+    try:
+        bot_state.log(f"[ENGINE PATCH] majorlogin ban-patch skipped: {_patch_err}", "warning")
+    except Exception:
+        pass
+
 
 # ==================== GLORY PERSISTENCE ====================
 _glory_memo: Optional[int] = None
@@ -2368,6 +2398,17 @@ async def create_four_accounts(region: str, clan_id: str, count: int = 4, passwo
             if entry.get("access_token"):
                 cache_set(uid_s, entry)
                 br_engine.cache_set(uid_s, entry)
+
+        # Match the squad size to the number of bots actually launched.
+        # The engine otherwise waits for a hard 4/4 squad and never starts
+        # matchmaking when the user launched 1, 2 or 3 bots.
+        try:
+            _squad_n = max(1, min(int(count), 4))
+            br_engine.TEAM_SIZE = _squad_n
+            br_engine.TEAM_BOTS = _squad_n
+            br_engine.TEAM_MODE = _squad_n > 1
+        except Exception:
+            pass
 
         # Launch workers for each bot
         _prog(f"[LAUNCH] Launching {len(accounts)} BR Glory bot workers into lobby...")
