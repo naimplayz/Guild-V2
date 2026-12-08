@@ -2217,6 +2217,9 @@ async def account_loop_guest(uid: str, password: str, region_override: Optional[
 
 # ==================== FOUR-ACCOUNT SQUAD CREATION ====================
 async def create_four_accounts(region: str, clan_id: str, count: int = 4, password_prefix: str = "NAIM", owner_username: Optional[str] = None):
+    # Guild glory is not awarded for a solo (1 bot) BR match, so the minimum
+    # squad is a duo (2 bots). Clamp server-side too, never trust the client.
+    count = max(2, min(4, int(count)))
     bot_state.creating = True
     bot_state.create_progress = []
     bot_state.create_meta = {
@@ -2403,7 +2406,7 @@ async def create_four_accounts(region: str, clan_id: str, count: int = 4, passwo
         # The engine otherwise waits for a hard 4/4 squad and never starts
         # matchmaking when the user launched 1, 2 or 3 bots.
         try:
-            _squad_n = max(1, min(int(count), 4))
+            _squad_n = max(2, min(int(count), 4))
             br_engine.TEAM_SIZE = _squad_n
             br_engine.TEAM_BOTS = _squad_n
             br_engine.TEAM_MODE = _squad_n > 1
@@ -2649,7 +2652,7 @@ async def api_create_team(request):
         count = int(body.get("count", 4))
         if bot_state.creating:
             return aiohttp.web.json_response({"ok": False, "error": "Creation already in progress"})
-        count = max(1, min(4, count))
+        count = max(2, min(4, count))
         asyncio.create_task(create_four_accounts(region, clan_id, count, "NAIM"))
         return aiohttp.web.json_response({"ok": True, "msg": f"Creating {count} NAIM bots for {region}..."})
     except Exception as e:
@@ -2865,7 +2868,7 @@ async def api_start_guild(request):
         return aiohttp.web.json_response({"ok": False, "error": "Not logged in"})
     body = await request.json()
     guild_id = str(body.get("clan_id") or body.get("guild_id", "")).strip()
-    count = int(body.get("count", 4))
+    count = max(2, min(4, int(body.get("count", 4))))
     region = str(body.get("region", "BD")).upper()
     if not guild_id:
         return aiohttp.web.json_response({"ok": False, "error": "Guild / Clan ID is required"})

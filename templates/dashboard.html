@@ -747,10 +747,9 @@ button.dtl-btn.accent{background:rgba(173,80,255,.12)!important;border-color:rgb
                     <input id="g-clan" type="text" placeholder="Enter guild ID (e.g. 3101807266)" inputmode="numeric"></div>
                 <div class="field"><label><i class="fa-solid fa-robot"></i>Squad Size</label>
                     <select id="g-count">
-                        <option value="1">1 Bot</option>
-                        <option value="2">2 Bots</option>
-                        <option value="3">3 Bots</option>
-                        <option value="4" selected>4 Bots (Full Squad)</option>
+                        <option value="2" selected>2 Bots (Duo - Minimum)</option>
+                        <option value="3">3 Bots (Trio)</option>
+                        <option value="4">4 Bots (Full Squad)</option>
                     </select></div>
             </div>
 
@@ -993,8 +992,8 @@ async function loadMe(){
 }
 
 function updateLaunchButton(){
-    const count = parseInt(document.getElementById("g-count").value, 10) || 1;
-    document.getElementById("g-cost").innerText = count + " credit" + (count > 1 ? "s" : "");
+    const count = Math.max(2, parseInt(document.getElementById("g-count").value, 10) || 2);
+    document.getElementById("g-cost").innerText = count + " credits";
     const btn = document.getElementById("launch-btn");
     const txt = document.getElementById("launch-text");
     if(btn.dataset.loading === "true") return;
@@ -2009,9 +2008,10 @@ function _renderLaunchProgress(meta, fallbackTotal){
 
 async function launchGroup(){
     const clan = document.getElementById("g-clan").value.trim();
-    const count = parseInt(document.getElementById("g-count").value, 10);
+    const count = Math.max(2, parseInt(document.getElementById("g-count").value, 10) || 2);
     const region = document.getElementById("g-region").value;
     if(!clan){ toast("Enter Clan ID", "error"); return; }
+    if(count < 2){ toast("Minimum 2 bots (Duo) required for guild glory", "error"); return; }
     if(me.credits < count){ toast("Not enough credits", "error"); return; }
 
     const launchButton = document.getElementById("launch-btn");
