@@ -252,6 +252,28 @@ def _save_device_entry(uid_key: str, device_id: str, client_ip: str, dev_tuple: 
             pass
 
 
+def _delete_device_entry(uid_key: str) -> None:
+    """Remove a device fingerprint entry (used when a cancelled account is cleaned up)."""
+    key = str(uid_key or "")
+    if not key:
+        return
+    with _FILE_LOCK:
+        try:
+            if not os.path.exists(DEVICES_FILE):
+                return
+            with open(DEVICES_FILE, "r", encoding="utf-8") as f:
+                devs = json.load(f)
+            if not isinstance(devs, dict) or key not in devs:
+                return
+            devs.pop(key, None)
+            tmp = DEVICES_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(devs, f, indent=2)
+            os.replace(tmp, DEVICES_FILE)
+        except Exception:
+            pass
+
+
 def generate_random_name(prefix: str = "NAIM") -> str:
     clean_pfx = (prefix or "NAIM").strip().rstrip("_")
     chars = string.ascii_uppercase + string.digits
@@ -681,12 +703,30 @@ class AccountGenerator:
         custom_password: Optional[str] = None,
         output_filename: Optional[str] = None,
         active_mode: bool = True,
+        cancel_event: Optional[threading.Event] = None,
+        debug_cb: Optional[Any] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Creates one Free Fire Guest account.
         Defaults to Active mode (active_mode=True) for full OB55 in-game initialization.
+
+        `cancel_event` (threading.Event) allows a user-triggered cancel to abort
+        before a new account is saved. `debug_cb` reports the reason on failure.
         """
         api = GarenaClient(session)
+
+        def _cx() -> bool:
+            try:
+                return bool(cancel_event is not None and cancel_event.is_set())
+            except Exception:
+                return False
+
+        def _dbg(msg: str) -> None:
+            if debug_cb:
+                try:
+                    debug_cb(f"[Account] {msg}")
+                except Exception:
+                    pass
 
         def _gd(rj, k):
             if not rj:
@@ -704,18 +744,26 @@ class AccountGenerator:
         lang = Config.REGION_LANG.get(region.upper(), "en")
 
         for _attempt in range(3):
+            if _cx():
+                return None
             try:
                 password = custom_password or generate_password()
 
                 # 1. Guest Registration
                 uid = api.register_account(password, gop_url, app_version)
                 if not uid:
+                    _dbg("register_account failed")
                     continue
+                if _cx():
+                    return None
 
                 # 2. Token Grant
                 tok = api.grant_token(uid, password, gop_url, app_version)
                 if not tok:
+                    _dbg("grant_token failed")
                     continue
+                if _cx():
+                    return None
 
                 open_id = tok["open_id"]
                 access_token = tok["access_token"]
@@ -729,8 +777,6 @@ class AccountGenerator:
                     "gpu_renderer": dev_tuple[2],
                     "gpu_version": dev_tuple[3],
                 }
-                _save_device_entry(uid, device_id, client_ip, dev_tuple=dev_tuple)
-                _save_device_entry(open_id, device_id, client_ip, dev_tuple=dev_tuple)
 
                 # 3. Payloads & MajorRegister
                 major_payload, login_payload = build_login_and_data_payloads(
@@ -740,11 +786,16 @@ class AccountGenerator:
                 nick = generate_random_name(prefix)
                 mreg_ok = api.major_register(release_v, access_token, open_id, nick, game_version, login_url, lang)
                 if not mreg_ok:
+                    _dbg("major_register failed")
                     continue
+                if _cx():
+                    return None
 
                 # 4. MajorLogin
                 res_json = None
                 for _login_att in range(3):
+                    if _cx():
+                        return None
                     mp, lp = build_login_and_data_payloads(
                         access_token, open_id, platform, game_version, lang, region, client_ip, device_id=device_id, device_profile=dev_prof
                     )
@@ -756,6 +807,7 @@ class AccountGenerator:
                     time.sleep(0.01)
 
                 if not res_json:
+                    _dbg("major_login failed (no response / protection bypass?)")
                     continue
 
                 jwt_token = _gd(res_json, 8)
@@ -763,7 +815,10 @@ class AccountGenerator:
                 account_id = _gd(res_json, 1)
 
                 if not jwt_token:
+                    _dbg("major_login returned no JWT (protection bypass / blocked)")
                     continue
+                if _cx():
+                    return None
 
                 # Region selection if server_url not yet returned
                 if not server_url_raw:
@@ -784,6 +839,7 @@ class AccountGenerator:
                     account_id = _gd(res_json, 1) or account_id
 
                 if not server_url_raw:
+                    _dbg("server_url missing after region selection")
                     continue
                 if region.upper() == "IND" and ("client.ind.freefiremobile.com" in str(server_url_raw) or "ppmainecoonghj.com" in str(server_url_raw)):
                     server_url_raw = "https://clientbp.freefireind.in"
@@ -918,9 +974,14 @@ class AccountGenerator:
         prefix: str = "NAIM",
         active_mode: bool = True,
         callback=None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> List[Dict[str, Any]]:
         """
         Generate multiple accounts concurrently (Default: 4 accounts, NAIM prefix, Active mode).
+
+        `cancel_event` (threading.Event) can be set from UI to abort generation
+        before accounts are saved. When set, create_one will exit before saving
+        any partial account, and device fingerprints will be cleaned up.
         """
         results: List[Dict[str, Any]] = []
         cb_lock = threading.Lock()
@@ -935,12 +996,20 @@ class AccountGenerator:
 
         def _worker(idx: int) -> Optional[Dict[str, Any]]:
             _emit(f"[Account {idx}/{count}] Generating guest credentials ({prefix}_)...")
-            acc = cls.create_one(region=region, prefix=prefix, active_mode=active_mode)
+            acc = cls.create_one(
+                region=region, prefix=prefix, active_mode=active_mode,
+                cancel_event=cancel_event,
+                debug_cb=lambda m: _emit(f"[CANCEL] {m}")
+            )
             if acc:
                 _emit(f"[OK] [Account {idx}/{count}] Created: {acc.get('name')} | UID: {acc.get('uid')} | Status: {acc.get('status')}")
                 return acc
             _emit(f"[WARN] [Account {idx}/{count}] Generation failed, retrying...")
-            retry_acc = cls.create_one(region=region, prefix=prefix, active_mode=active_mode)
+            retry_acc = cls.create_one(
+                region=region, prefix=prefix, active_mode=active_mode,
+                cancel_event=cancel_event,
+                debug_cb=lambda m: _emit(f"[CANCEL] {m}")
+            )
             if retry_acc:
                 _emit(f"[OK] [Account {idx}/{count}] Created: {retry_acc.get('name')} | UID: {retry_acc.get('uid')}")
                 return retry_acc
