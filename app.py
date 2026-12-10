@@ -2324,13 +2324,220 @@ async def account_loop_guest(uid: str, password: str, region_override: Optional[
             await asyncio.sleep(1.5)
 
 
-# ==================== FOUR-ACCOUNT SQUAD CREATION ====================
+# ==================== SQUAD CREATION (2-4 per squad, 8-48 total) ====================
+SQUAD_BATCH_SIZE = 4
+ALLOWED_BOT_COUNTS = (2, 3, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48)
+
+
+def _normalize_bot_count(value) -> int:
+    """Supported counts only: 2-4 = one squad, 8-48 = separate 4-bot squads."""
+    try:
+        n = int(value)
+    except Exception:
+        n = 4
+    if n in ALLOWED_BOT_COUNTS:
+        return n
+    if n <= 4:
+        return max(2, min(4, n))
+    n = max(4, min(48, n))
+    return (n // SQUAD_BATCH_SIZE) * SQUAD_BATCH_SIZE
+
+
+async def _create_squad_batch(region: str, clan_id: str, batch_size: int, seen_uids: set,
+                              prog, created_before: int, overall_total: int,
+                              squad_index: int, squads_total: int) -> list:
+    """Generate exactly `batch_size` fresh accounts, save one team, launch its workers.
+
+    Guest generation never gives up: it keeps retrying until the batch is full.
+    UIDs are deduplicated across ALL squads (seen_uids), so one account can never
+    land in two teams.
+    """
+    loop = asyncio.get_running_loop()
+    accounts = []
+    round_no = 0
+    while len(accounts) < batch_size:
+        round_no += 1
+        remaining = batch_size - len(accounts)
+        try:
+            bot_state.create_meta["gen_base"] = created_before + len(accounts)
+            bot_state.create_meta["gen_round"] = round_no
+            bot_state.create_meta["total"] = overall_total
+        except Exception:
+            pass
+        prog(f"[SQUAD {squad_index}/{squads_total}] Round {round_no} · creating {remaining} guest account(s)...")
+        try:
+            batch = await asyncio.wait_for(
+                loop.run_in_executor(
+                    None,
+                    lambda r=remaining: AccountGenerator.generate_batch(
+                        count=r,
+                        region=region,
+                        prefix="NAIM",
+                        active_mode=True,
+                        callback=prog
+                    )
+                ),
+                timeout=300.0,
+            )
+        except asyncio.TimeoutError:
+            prog(f"[WARN] Generator timeout (squad {squad_index}, round {round_no}) — retry cholbe, cancel hocche na")
+            batch = []
+        except Exception as gen_err:
+            prog(f"[WARN] Generator error (squad {squad_index}, round {round_no}): {gen_err} — retry cholbe")
+            batch = []
+
+        for a in (batch or []):
+            uid_k = str(a.get("uid") or "")
+            if not uid_k or not a.get("password") or uid_k in seen_uids:
+                continue
+            seen_uids.add(uid_k)
+            accounts.append(a)
+
+        try:
+            done_now = created_before + len(accounts)
+            bot_state.create_meta["done"] = done_now
+            bot_state.create_meta["step"] = 2
+            bot_state.create_meta["stage_text"] = (
+                f"Squad {squad_index}/{squads_total} · accounts {done_now} of {overall_total}"
+            )
+        except Exception:
+            pass
+
+        if len(accounts) < batch_size:
+            prog(
+                f"[RETRY] Squad {squad_index}: {len(accounts)}/{batch_size} bot ID created — "
+                f"cancel hocche na, abar guest generate korchi..."
+            )
+            await asyncio.sleep(2.0)
+
+    accounts = accounts[:batch_size]
+
+    prog(f"[SQUAD {squad_index}/{squads_total}] {len(accounts)} account ready — team file save hocche...")
+
+    # Save this squad as its own team/group (separate 4-bot AI squad)
+    team_accounts = [
+        {
+            "uid": str(a["uid"]),
+            "password": str(a["password"]),
+            "account_id": str(a.get("account_id", "")),
+            "nickname": str(a.get("name", "")),
+            "jwt_token": str(a.get("jwt_token") or a.get("token") or ""),
+            "server_url": _normalize_server_url(a.get("server_url"), region),
+            "functional_addrs": str(a.get("functional_addrs") or ""),
+            "informational_addrs": str(a.get("informational_addrs") or ""),
+            "server_time": int(a.get("server_time") or time.time()),
+            "aes_ak": a.get("aes_ak", ""),
+            "iv_i": a.get("iv_i", "")
+        }
+        for a in accounts
+    ]
+    gid = save_team_file(clan_id, region, team_accounts)
+    prog(f"[TEAM SAVED] Squad {squad_index}/{squads_total} → Group {gid} ({len(accounts)} bots)")
+
+    # Pre-seed session cache with active tokens and real session keys (only when JWT exists)
+    for a in accounts:
+        uid_s = str(a["uid"])
+        tok_val = a.get("jwt_token") or a.get("token")
+        if not tok_val:
+            continue
+        ak_val = a.get("aes_ak")
+        if isinstance(ak_val, str) and ak_val:
+            try: ak_val = bytes.fromhex(ak_val)
+            except Exception: ak_val = AES_KEY
+        elif not isinstance(ak_val, (bytes, bytearray)):
+            ak_val = AES_KEY
+
+        iv_val = a.get("iv_i")
+        if isinstance(iv_val, str) and iv_val:
+            try: iv_val = bytes.fromhex(iv_val)
+            except Exception: iv_val = AES_IV
+        elif not isinstance(iv_val, (bytes, bytearray)):
+            iv_val = AES_IV
+
+        st_val = int(a.get("server_time") or time.time())
+
+        entry = {
+            "uid": uid_s,
+            "password": str(a["password"]),
+            "account_id": str(a.get("account_id") or uid_s),
+            "nickname": str(a.get("name") or a.get("nickname") or f"NAIM_{uid_s[-4:]}"),
+            "region": region,
+            "level": int(a.get("level", 2) or 2),
+            "exp": int(a.get("exp", 48) or 48),
+            "likes": 0,
+            "token": tok_val,
+            "server_url": _normalize_server_url(a.get("server_url"), region),
+            "functional_addrs": a.get("functional_addrs") or ("" if str(region).upper() == "IND" else "202.81.106.94:39699"),
+            "informational_addrs": a.get("informational_addrs") or ("" if str(region).upper() == "IND" else "202.81.106.13:39801"),
+            "access_token": a.get("access_token"),
+            "auth_type": "guest",
+            "auth_uid": uid_s,
+            "auth_password": str(a["password"]),
+            "release_version": "OB55",
+            "client_version": "1.132.21",
+            "aes_ak": ak_val,
+            "iv_i": iv_val,
+            "server_time": st_val,
+        }
+        _existing_c = br_engine.cache_get(uid_s) or cache_get(uid_s)
+        if not entry.get("access_token") and isinstance(_existing_c, dict) and _existing_c.get("access_token"):
+            entry["access_token"] = _existing_c["access_token"]
+        if entry.get("access_token"):
+            cache_set(uid_s, entry)
+            br_engine.cache_set(uid_s, entry)
+
+    # Match the squad size to the bots actually launched in THIS squad.
+    try:
+        _squad_n = max(2, min(int(batch_size), 4))
+        br_engine.TEAM_SIZE = _squad_n
+        br_engine.TEAM_BOTS = _squad_n
+        br_engine.TEAM_MODE = _squad_n > 1
+        globals()["TEAM_SIZE"] = _squad_n
+        globals()["TEAM_BOTS"] = _squad_n
+        globals()["TEAM_MODE"] = _squad_n > 1
+    except Exception:
+        pass
+
+    # Launch workers for this squad (join guild + UDP + matchmaking), then next squad starts
+    prog(f"[LAUNCH] Squad {squad_index}/{squads_total}: launching {len(accounts)} BR Glory bot worker(s)...")
+    for i, a in enumerate(accounts):
+        uid_s = str(a["uid"])
+        acc_id_s = str(a.get("account_id") or uid_s)
+        bot_state.register_account(
+            uid=acc_id_s,
+            nickname=str(a.get("name") or a.get("nickname") or f"NAIM_{uid_s[-4:]}"),
+            region=region,
+            level=int(a.get("level", 2) or 2),
+            exp=int(a.get("exp", 48) or 48),
+            likes=0,
+            token=a.get("jwt_token") or a.get("token"),
+            auth_uid=uid_s,
+            group_id=gid,
+            clan_id=str(clan_id),
+        )
+        bot_state.update_status(acc_id_s, "CONNECTING", 0)
+        task = asyncio.create_task(br_engine.account_loop_guest(
+            uid_s, a["password"],
+            region_override=region, clan_override=clan_id,
+            group_id=gid
+        ))
+        bot_state.account_workers[uid_s] = task
+        prog(f"   [OK] Squad {squad_index} · bot worker {i+1}/{len(accounts)} active (UID: {a['uid']})")
+
+    return accounts
+
+
 async def create_four_accounts(region: str, clan_id: str, count: int = 4, password_prefix: str = "NAIM", owner_username: Optional[str] = None):
-    # Guild glory is not awarded for a solo (1 bot) BR match, so the minimum
-    # squad is a duo (2 bots). Clamp server-side too, never trust the client.
-    count = max(2, min(4, int(count)))
+    """Create 2-4 bots as one squad, or 8-48 bots as separate 4-bot squads.
+
+    For 8+ bots the squads are launched one after another: first 4 bots are
+    created, joined to the guild and their UDP/matchmaking starts, then the
+    next 4 bots are created, and so on until the selected count is reached.
+    """
+    count = _normalize_bot_count(count)
     bot_state.creating = True
     bot_state.create_progress = []
+    squads_total = 1 if count <= SQUAD_BATCH_SIZE else (count + SQUAD_BATCH_SIZE - 1) // SQUAD_BATCH_SIZE
     bot_state.create_meta = {
         "active": True,
         "step": 1,
@@ -2339,6 +2546,8 @@ async def create_four_accounts(region: str, clan_id: str, count: int = 4, passwo
         "region": region,
         "clan_id": str(clan_id),
         "started_at": time.time(),
+        "squads_total": squads_total,
+        "squad_index": 0,
         "stage_text": f"Connecting to {region} guest service...",
     }
 
@@ -2359,7 +2568,7 @@ async def create_four_accounts(region: str, clan_id: str, count: int = 4, passwo
             m = _re.search(r"(\d+)\s*/\s*(\d+)", str(s))
             if m:
                 try:
-                    # Multi-round generation: batch progress ke overall progress e
+                    # Multi-squad generation: batch progress ke overall progress e
                     # convert kori, jate counter pichone na jay.
                     base = int(bot_state.create_meta.get("gen_base", 0) or 0)
                     bot_state.create_meta["done"] = min(count, base + int(m.group(1)))
@@ -2369,188 +2578,71 @@ async def create_four_accounts(region: str, clan_id: str, count: int = 4, passwo
         bot_state.log(s, "info")
 
     try:
-        _prog(f"[NAIM GENERATOR] Initializing Active Guest Generation ({count} bots, Region: {region})...")
+        _prog(
+            f"[NAIM GENERATOR] Initializing Active Guest Generation "
+            f"({count} bots, Region: {region}, Squads: {squads_total})..."
+        )
         bot_state.create_meta["step"] = 2
         bot_state.create_meta["stage_text"] = f"Generating accounts · 0 of {count}"
-        loop = asyncio.get_running_loop()
 
-        # ── NO-CANCEL GUEST GENERATION ───────────────────────────────────
-        # Jotokkhon `count` ta bot ID (default 4) create na hoy, totokkhon
-        # guest generation retry cholbe. Fail korle cancel hobe na.
-        accounts = []
+        all_accounts = []
         seen_uids = set()
-        round_no = 0
-        while len(accounts) < count:
-            round_no += 1
-            remaining = count - len(accounts)
-            bot_state.create_meta["gen_base"] = len(accounts)
-            bot_state.create_meta["gen_round"] = round_no
-            _prog(f"[GEN] Round {round_no} · creating {remaining} guest account(s)...")
-            try:
-                batch = await asyncio.wait_for(
-                    loop.run_in_executor(
-                        None,
-                        lambda r=remaining: AccountGenerator.generate_batch(
-                            count=r,
-                            region=region,
-                            prefix="NAIM",
-                            active_mode=True,
-                            callback=_prog
-                        )
-                    ),
-                    timeout=300.0,
-                )
-            except asyncio.TimeoutError:
-                _prog(f"[WARN] Generator timeout (round {round_no}) — retry cholbe, cancel hocche na")
-                batch = []
-            except Exception as gen_err:
-                _prog(f"[WARN] Generator error (round {round_no}): {gen_err} — retry cholbe")
-                batch = []
+        squad_index = 0
 
-            for a in (batch or []):
-                uid_k = str(a.get("uid") or "")
-                if not uid_k or uid_k in seen_uids:
-                    continue
-                seen_uids.add(uid_k)
-                accounts.append(a)
-
-            bot_state.create_meta["done"] = len(accounts)
-            bot_state.create_meta["total"] = count
+        # ── NO-CANCEL MULTI-SQUAD GENERATION ─────────────────────────────
+        # Prottek squad (max 4 bot) alada team file + alada worker group.
+        # Jotokkhon selected count na hoy, totokkhon generation chalbe.
+        while len(all_accounts) < count:
+            squad_index += 1
+            batch_size = min(SQUAD_BATCH_SIZE, count - len(all_accounts))
+            bot_state.create_meta["squad_index"] = squad_index
+            bot_state.create_meta["gen_base"] = len(all_accounts)
             bot_state.create_meta["step"] = 2
-            bot_state.create_meta["gen_round"] = round_no
-            if len(accounts) < count:
-                bot_state.create_meta["stage_text"] = (
-                    f"Generating accounts · {len(accounts)} of {count} "
-                    f"(retry {round_no}, cancelling na)"
-                )
-                _prog(
-                    f"[RETRY] {len(accounts)}/{count} bot ID created — "
-                    f"cancel hocche na, abar guest generate korchi..."
-                )
-                await asyncio.sleep(2.0)
-            else:
-                bot_state.create_meta["stage_text"] = (
-                    f"Generating accounts · {len(accounts)} of {count} (done)"
-                )
-
-        accounts = accounts[:count]
-
-        bot_state.create_meta["done"] = len(accounts)
-        bot_state.create_meta["step"] = 3
-        bot_state.create_meta["stage_text"] = f"Preparing group for clan {clan_id}..."
-
-        # Save to team file
-        team_accounts = [
-            {
-                "uid": str(a["uid"]),
-                "password": str(a["password"]),
-                "account_id": str(a.get("account_id", "")),
-                "nickname": str(a.get("name", "")),
-                "jwt_token": str(a.get("jwt_token") or a.get("token") or ""),
-                "server_url": _normalize_server_url(a.get("server_url"), region),
-                "functional_addrs": str(a.get("functional_addrs") or ""),
-                "informational_addrs": str(a.get("informational_addrs") or ""),
-                "server_time": int(a.get("server_time") or time.time()),
-                "aes_ak": a.get("aes_ak", ""),
-                "iv_i": a.get("iv_i", "")
-            }
-            for a in accounts
-        ]
-        gid = save_team_file(clan_id, region, team_accounts)
-        _prog(f"[TEAM SAVED] Created Group {gid} ({len(accounts)} bots)")
-
-        # Pre-seed session cache with active tokens and real session keys (only when JWT exists)
-        for a in accounts:
-            uid_s = str(a["uid"])
-            tok_val = a.get("jwt_token") or a.get("token")
-            if not tok_val:
-                continue
-            ak_val = a.get("aes_ak")
-            if isinstance(ak_val, str) and ak_val:
-                try: ak_val = bytes.fromhex(ak_val)
-                except Exception: ak_val = AES_KEY
-            elif not isinstance(ak_val, (bytes, bytearray)):
-                ak_val = AES_KEY
-
-            iv_val = a.get("iv_i")
-            if isinstance(iv_val, str) and iv_val:
-                try: iv_val = bytes.fromhex(iv_val)
-                except Exception: iv_val = AES_IV
-            elif not isinstance(iv_val, (bytes, bytearray)):
-                iv_val = AES_IV
-
-            st_val = int(a.get("server_time") or time.time())
-
-            entry = {
-                "uid": uid_s,
-                "password": str(a["password"]),
-                "account_id": str(a.get("account_id") or uid_s),
-                "nickname": str(a.get("name") or a.get("nickname") or f"NAIM_{uid_s[-4:]}"),
-                "region": region,
-                "level": int(a.get("level", 2) or 2),
-                "exp": int(a.get("exp", 48) or 48),
-                "likes": 0,
-                "token": tok_val,
-                "server_url": _normalize_server_url(a.get("server_url"), region),
-                "functional_addrs": a.get("functional_addrs") or ("" if str(region).upper() == "IND" else "202.81.106.94:39699"),
-                "informational_addrs": a.get("informational_addrs") or ("" if str(region).upper() == "IND" else "202.81.106.13:39801"),
-                "access_token": a.get("access_token"),
-                "auth_type": "guest",
-                "auth_uid": uid_s,
-                "auth_password": str(a["password"]),
-                "release_version": "OB55",
-                "client_version": "1.132.21",
-                "aes_ak": ak_val,
-                "iv_i": iv_val,
-                "server_time": st_val,
-            }
-            _existing_c = br_engine.cache_get(uid_s) or cache_get(uid_s)
-            if not entry.get("access_token") and isinstance(_existing_c, dict) and _existing_c.get("access_token"):
-                entry["access_token"] = _existing_c["access_token"]
-            if entry.get("access_token"):
-                cache_set(uid_s, entry)
-                br_engine.cache_set(uid_s, entry)
-
-        # Match the squad size to the number of bots actually launched.
-        # The engine otherwise waits for a hard 4/4 squad and never starts
-        # matchmaking when the user launched 1, 2 or 3 bots.
-        try:
-            _squad_n = max(2, min(int(count), 4))
-            br_engine.TEAM_SIZE = _squad_n
-            br_engine.TEAM_BOTS = _squad_n
-            br_engine.TEAM_MODE = _squad_n > 1
-        except Exception:
-            pass
-
-        # Launch workers for each bot
-        _prog(f"[LAUNCH] Launching {len(accounts)} BR Glory bot workers into lobby...")
-        for i, a in enumerate(accounts):
-            uid_s = str(a["uid"])
-            acc_id_s = str(a.get("account_id") or uid_s)
-            bot_state.register_account(
-                uid=acc_id_s,
-                nickname=str(a.get("name") or a.get("nickname") or f"NAIM_{uid_s[-4:]}"),
-                region=region,
-                level=int(a.get("level", 2) or 2),
-                exp=int(a.get("exp", 48) or 48),
-                likes=0,
-                token=a.get("jwt_token") or a.get("token"),
-                auth_uid=uid_s,
-                group_id=gid,
-                clan_id=str(clan_id),
+            bot_state.create_meta["stage_text"] = (
+                f"Squad {squad_index}/{squads_total} · generating {batch_size} bot(s)"
             )
-            bot_state.update_status(acc_id_s, "CONNECTING", 0)
-            task = asyncio.create_task(br_engine.account_loop_guest(
-                uid_s, a["password"],
-                region_override=region, clan_override=clan_id,
-                group_id=gid
-            ))
-            bot_state.account_workers[uid_s] = task
-            _prog(f"   [OK] Bot worker {i+1}/{len(accounts)} active (UID: {a['uid']})")
+            _prog(
+                f"[SQUAD {squad_index}/{squads_total}] Starting separate {batch_size}-bot squad "
+                f"({len(all_accounts)}/{count} bots already live)..."
+            )
 
-        bot_state.create_meta["stage_text"] = f"Group ready · {len(accounts)}/{count} bots live!"
-        _prog(f"[READY] All {len(accounts)} NAIM BR Rank Glory bots active & matchmaking!")
-        return accounts
+            batch_accounts = await _create_squad_batch(
+                region=region,
+                clan_id=clan_id,
+                batch_size=batch_size,
+                seen_uids=seen_uids,
+                prog=_prog,
+                created_before=len(all_accounts),
+                overall_total=count,
+                squad_index=squad_index,
+                squads_total=squads_total,
+            )
+
+            if not batch_accounts:
+                _prog(f"[WARN] Squad {squad_index} generate hoyni — abar chesta korchi...")
+                await asyncio.sleep(3.0)
+                continue
+
+            all_accounts.extend(batch_accounts)
+            bot_state.create_meta["done"] = len(all_accounts)
+            bot_state.create_meta["total"] = count
+
+            if len(all_accounts) < count:
+                _prog(
+                    f"[SQUAD READY] {len(all_accounts)}/{count} bots live · "
+                    f"next {min(SQUAD_BATCH_SIZE, count - len(all_accounts))}-bot squad shuru hocche..."
+                )
+                # Chhoto pause — age squad er UDP/matchmaking settle hote time dei
+                await asyncio.sleep(2.0)
+
+        bot_state.create_meta["step"] = 3
+        bot_state.create_meta["done"] = len(all_accounts)
+        bot_state.create_meta["total"] = count
+        bot_state.create_meta["stage_text"] = (
+            f"All {len(all_accounts)} bots live · {squads_total} squad(s) matchmaking"
+        )
+        _prog(f"[READY] All {len(all_accounts)} NAIM BR Rank Glory bots active & matchmaking!")
+        return all_accounts
 
     except Exception as e:
         _prog(f"[ERR] Error during squad creation: {e}")
@@ -2761,7 +2853,7 @@ async def api_create_team(request):
         count = int(body.get("count", 4))
         if bot_state.creating:
             return aiohttp.web.json_response({"ok": False, "error": "Creation already in progress"})
-        count = max(2, min(4, count))
+        count = _normalize_bot_count(count)
         asyncio.create_task(create_four_accounts(region, clan_id, count, "NAIM"))
         return aiohttp.web.json_response({"ok": True, "msg": f"Creating {count} NAIM bots for {region}..."})
     except Exception as e:
@@ -2977,7 +3069,7 @@ async def api_start_guild(request):
         return aiohttp.web.json_response({"ok": False, "error": "Not logged in"})
     body = await request.json()
     guild_id = str(body.get("clan_id") or body.get("guild_id", "")).strip()
-    count = max(2, min(4, int(body.get("count", 4))))
+    count = _normalize_bot_count(body.get("count", 4))
     region = str(body.get("region", "BD")).upper()
     if not guild_id:
         return aiohttp.web.json_response({"ok": False, "error": "Guild / Clan ID is required"})
